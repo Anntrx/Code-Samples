@@ -1,25 +1,32 @@
 local Players = game:GetService("Players")
 local DataStoreService = game:GetService("DataStoreService")
 local HttpService = game:GetService("HttpService")
+local RunService = game:GetService("RunService")
 
-local STORE_NAME = "PlayerData_V3"
-local SCHEMA_VERSION = 3
-local SERVER_PEPPER = "4d5a8f9c2b"
+local STORE_NAME = "Leaderstats_V2"
+local SCHEMA_VERSION = 2
+local SERVER_PEPPER = "4jbf78459nfh"
+local AUTOSAVE_SECONDS = 60
 
 local LIMITS = {
 	CoinsMax = 5_000_000_000,
+	GemsMax = 1_000_000_000,
 	LevelMax = 10_000,
 	XPMax = 10_000_000_000,
 }
 
 local DELTA_LIMITS = {
 	CoinsPerMinute = 2_000_000,
+	GemsPerMinute = 250_000,
 	XPPerMinute = 5_000_000,
 }
 
 local store = DataStoreService:GetDataStore(STORE_NAME)
-local ActiveSessions: { [number]: boolean } = {}
+
+local ActiveUserLocks: { [number]: boolean } = {}
 local Sessions: { [Player]: any } = {}
+
+local STAT_KEYS = { "Coins", "Gems", "Level", "XP" }
 
 local function checksum(str: string): string
 	local h = 2166136261
@@ -30,30 +37,13 @@ local function checksum(str: string): string
 	return string.format("%08x", h)
 end
 
-local function makeIntegrityStamp(userId: number, data: any): string
-	local payload = {
-		uid = userId,
-		v = data._v,
-		Coins = data.Coins,
-		Level = data.Level,
-		XP = data.XP,
-		LastSaveUnix = data.LastSaveUnix,
-	}
-	local json = HttpService:JSONEncode(payload)
-	return checksum(json .. "|" .. SERVER_PEPPER)
-end
-
 local function isFiniteNumber(n: any): boolean
 	return typeof(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
 end
 
 local function clamp(n: number, minv: number, maxv: number): number
-	if n < minv then
-		return minv
-	end
-	if n > maxv then
-		return maxv
-	end
+	if n < minv then return minv end
+	if n > maxv then return maxv end
 	return n
 end
 
@@ -61,12 +51,27 @@ local function defaultData()
 	return {
 		_v = SCHEMA_VERSION,
 		Coins = 0,
+		Gems = 0,
 		Level = 1,
 		XP = 0,
 		LastSaveUnix = 0,
 		LastServerJobId = "",
 		Integrity = "",
 	}
+end
+
+local function makeIntegrityStamp(userId: number, data: any): string
+	local payload = {
+		uid = userId,
+		v = data._v,
+		Coins = data.Coins,
+		Gems = data.Gems,
+		Level = data.Level,
+		XP = data.XP,
+		LastSaveUnix = data.LastSaveUnix,
+	}
+	local json = HttpService:JSONEncode(payload)
+	return checksum(json .. "|" .. SERVER_PEPPER)
 end
 
 local function sanitizeLoaded(userId: number, loaded: any)
@@ -76,29 +81,24 @@ local function sanitizeLoaded(userId: number, loaded: any)
 	if loaded._v ~= SCHEMA_VERSION then
 		return defaultData(), false
 	end
-	if not isFiniteNumber(loaded.Coins) then
-		loaded.Coins = 0
-	end
-	if not isFiniteNumber(loaded.Level) then
-		loaded.Level = 1
-	end
-	if not isFiniteNumber(loaded.XP) then
-		loaded.XP = 0
-	end
+
+	if not isFiniteNumber(loaded.Coins) then loaded.Coins = 0 end
+	if not isFiniteNumber(loaded.Gems) then loaded.Gems = 0 end
+	if not isFiniteNumber(loaded.Level) then loaded.Level = 1 end
+	if not isFiniteNumber(loaded.XP) then loaded.XP = 0 end
+
 	loaded.Coins = clamp(math.floor(loaded.Coins), 0, LIMITS.CoinsMax)
+	loaded.Gems = clamp(math.floor(loaded.Gems), 0, LIMITS.GemsMax)
 	loaded.Level = clamp(math.floor(loaded.Level), 1, LIMITS.LevelMax)
 	loaded.XP = clamp(math.floor(loaded.XP), 0, LIMITS.XPMax)
-	if not isFiniteNumber(loaded.LastSaveUnix) then
-		loaded.LastSaveUnix = 0
-	end
-	if typeof(loaded.LastServerJobId) ~= "string" then
-		loaded.LastServerJobId = ""
-	end
-	if typeof(loaded.Integrity) ~= "string" then
-		loaded.Integrity = ""
-	end
+
+	if not isFiniteNumber(loaded.LastSaveUnix) then loaded.LastSaveUnix = 0 end
+	if typeof(loaded.LastServerJobId) ~= "string" then loaded.LastServerJobId = "" end
+	if typeof(loaded.Integrity) ~= "string" then loaded.Integrity = "" end
+
 	local expected = makeIntegrityStamp(userId, loaded)
 	local okIntegrity = (loaded.Integrity == expected)
+
 	return loaded, okIntegrity
 end
 
@@ -115,103 +115,184 @@ local function retry(fn: () -> any, attempts: number): (boolean, any)
 	return false, lastErr
 end
 
+local function createLeaderstats(player: Player, data: any)
+	local folder = Instance.new("Folder")
+	folder.Name = "leaderstats"
+	folder.Parent = player
+
+	local function makeInt(name: string, value: number)
+		local v = Instance.new("IntValue")
+		v.Name = name
+		v.Value = value
+		v.Parent = folder
+		return v
+	end
+
+	return {
+		Folder = folder,
+		Coins = makeInt("Coins", data.Coins),
+		Gems = makeInt("Gems", data.Gems),
+		Level = makeInt("Level", data.Level),
+		XP = makeInt("XP", data.XP),
+	}
+end
+
+local function applyValuesFromData(values: any, data: any)
+	values.Coins.Value = data.Coins
+	values.Gems.Value = data.Gems
+	values.Level.Value = data.Level
+	values.XP.Value = data.XP
+end
+
+local function updateDataFromValues(data: any, values: any)
+	data.Coins = values.Coins.Value
+	data.Gems = values.Gems.Value
+	data.Level = values.Level.Value
+	data.XP = values.XP.Value
+end
+
 local function enforceDeltaLimits(session: any)
 	local now = os.time()
 	local dt = math.max(now - session.LastSnapshotUnix, 1)
-	local coinsDelta = session.Data.Coins - session.LastCoinsSnapshot
-	local xpDelta = session.Data.XP - session.LastXPSnapshot
-	local coinsPerMin = (coinsDelta / dt) * 60
-	local xpPerMin = (xpDelta / dt) * 60
-	if coinsPerMin > DELTA_LIMITS.CoinsPerMinute then
-		local allowedGain = math.floor((DELTA_LIMITS.CoinsPerMinute / 60) * dt)
-		session.Data.Coins = session.LastCoinsSnapshot + allowedGain
+
+	local function limit(key: string, perMin: number)
+		local current = session.Data[key]
+		local snap = session.Snap[key]
+		local delta = current - snap
+		local perMinute = (delta / dt) * 60
+		if perMinute > perMin then
+			local allowedGain = math.floor((perMin / 60) * dt)
+			session.Data[key] = snap + allowedGain
+		end
+		session.Snap[key] = session.Data[key]
 	end
-	if xpPerMin > DELTA_LIMITS.XPPerMinute then
-		local allowedGain = math.floor((DELTA_LIMITS.XPPerMinute / 60) * dt)
-		session.Data.XP = session.LastXPSnapshot + allowedGain
-	end
-	session.LastCoinsSnapshot = session.Data.Coins
-	session.LastXPSnapshot = session.Data.XP
+
+	limit("Coins", DELTA_LIMITS.CoinsPerMinute)
+	limit("Gems", DELTA_LIMITS.GemsPerMinute)
+	limit("XP", DELTA_LIMITS.XPPerMinute)
+
 	session.LastSnapshotUnix = now
 end
 
+local function validateAndClampData(data: any)
+	data.Coins = clamp(math.floor(data.Coins), 0, LIMITS.CoinsMax)
+	data.Gems = clamp(math.floor(data.Gems), 0, LIMITS.GemsMax)
+	data.Level = clamp(math.floor(data.Level), 1, LIMITS.LevelMax)
+	data.XP = clamp(math.floor(data.XP), 0, LIMITS.XPMax)
+end
+
 local function saveSession(session: any): (boolean, string)
-	session.Data.Coins = clamp(math.floor(session.Data.Coins), 0, LIMITS.CoinsMax)
-	session.Data.Level = clamp(math.floor(session.Data.Level), 1, LIMITS.LevelMax)
-	session.Data.XP = clamp(math.floor(session.Data.XP), 0, LIMITS.XPMax)
+	validateAndClampData(session.Data)
 	enforceDeltaLimits(session)
+	applyValuesFromData(session.Values, session.Data)
+
 	local key = "u_" .. tostring(session.UserId)
+
 	local ok, errOrNil = retry(function()
 		return store:UpdateAsync(key, function(old)
 			local sanitizedOld, oldIntegrityOk = sanitizeLoaded(session.UserId, old)
 			if not oldIntegrityOk then
 				sanitizedOld = defaultData()
 			end
+
 			local newData = session.Data
-			if sanitizedOld.Coins > newData.Coins then
-				newData.Coins = sanitizedOld.Coins
-			end
+
+			if sanitizedOld.Coins > newData.Coins then newData.Coins = sanitizedOld.Coins end
+			if sanitizedOld.Gems > newData.Gems then newData.Gems = sanitizedOld.Gems end
+			if sanitizedOld.Level > newData.Level then newData.Level = sanitizedOld.Level end
+			if sanitizedOld.XP > newData.XP then newData.XP = sanitizedOld.XP end
+
 			newData.LastSaveUnix = os.time()
 			newData.LastServerJobId = game.JobId
 			newData.Integrity = makeIntegrityStamp(session.UserId, newData)
+
 			return newData
 		end)
 	end, 6)
+
 	if not ok then
 		return false, tostring(errOrNil)
 	end
+
 	session.Dirty = false
 	return true, "Saved"
 end
 
 local function closeSession(player: Player)
 	local session = Sessions[player]
-	if not session then
-		return
-	end
-	if session.Closed then
-		return
-	end
+	if not session then return end
+	if session.Closed then return end
+
 	if session.Dirty then
 		saveSession(session)
 	end
+
 	session.Closed = true
 	Sessions[player] = nil
-	ActiveSessions[session.UserId] = nil
+	ActiveUserLocks[session.UserId] = nil
 end
 
-local function awardCoins(player: Player, amount: number)
-	local session = Sessions[player]
-	if not session or session.Closed then
-		return
+local function lockDownLeaderstats(session: any)
+	local applying = false
+
+	local function hardReset()
+		if applying then return end
+		applying = true
+		applyValuesFromData(session.Values, session.Data)
+		applying = false
 	end
-	if typeof(amount) ~= "number" or amount <= 0 then
-		return
+
+	for _, key in ipairs(STAT_KEYS) do
+		local obj = session.Values[key]
+		obj.Changed:Connect(function()
+			if applying then return end
+			task.defer(function()
+				session.Data[key] = obj.Value
+				validateAndClampData(session.Data)
+				enforceDeltaLimits(session)
+				hardReset()
+				session.Dirty = true
+			end)
+		end)
 	end
-	session.Data.Coins += math.floor(amount)
-	session.Dirty = true
-	player:SetAttribute("Coins", session.Data.Coins)
+
+	return hardReset
 end
 
-local function addXP(player: Player, amount: number)
-	local session = Sessions[player]
-	if not session or session.Closed then
+local function award(session: any, key: string, amount: number)
+	if session.Closed then return end
+	if typeof(amount) ~= "number" or amount <= 0 or amount ~= amount or amount == math.huge or amount == -math.huge then
 		return
 	end
-	if typeof(amount) ~= "number" or amount <= 0 then
-		return
-	end
-	session.Data.XP += math.floor(amount)
+	session.Data[key] = (session.Data[key] or 0) + math.floor(amount)
+	validateAndClampData(session.Data)
+	enforceDeltaLimits(session)
+	applyValuesFromData(session.Values, session.Data)
 	session.Dirty = true
-	player:SetAttribute("XP", session.Data.XP)
+end
+
+local function spend(session: any, key: string, amount: number): boolean
+	if session.Closed then return false end
+	if typeof(amount) ~= "number" or amount <= 0 then return false end
+	amount = math.floor(amount)
+
+	local current = session.Data[key] or 0
+	if current < amount then return false end
+	session.Data[key] = current - amount
+	validateAndClampData(session.Data)
+	applyValuesFromData(session.Values, session.Data)
+	session.Dirty = true
+	return true
 end
 
 Players.PlayerAdded:Connect(function(player)
-	if ActiveSessions[player.UserId] then
+	if not RunService:IsServer() then return end
+
+	if ActiveUserLocks[player.UserId] then
 		player:Kick("Data already active. Please rejoin.")
 		return
 	end
-	ActiveSessions[player.UserId] = true
+	ActiveUserLocks[player.UserId] = true
 
 	local key = "u_" .. tostring(player.UserId)
 	local ok, loadedOrErr = retry(function()
@@ -219,7 +300,7 @@ Players.PlayerAdded:Connect(function(player)
 	end, 5)
 
 	if not ok then
-		ActiveSessions[player.UserId] = nil
+		ActiveUserLocks[player.UserId] = nil
 		player:Kick("Data failed to load. Please rejoin.")
 		return
 	end
@@ -229,33 +310,36 @@ Players.PlayerAdded:Connect(function(player)
 		data = defaultData()
 	end
 
+	validateAndClampData(data)
+
+	local values = createLeaderstats(player, data)
 	local now = os.time()
+
 	local session = {
 		UserId = player.UserId,
 		Data = data,
-		LoadedAtUnix = now,
-		LastCoinsSnapshot = data.Coins,
-		LastXPSnapshot = data.XP,
+		Values = values,
+		Snap = { Coins = data.Coins, Gems = data.Gems, XP = data.XP },
 		LastSnapshotUnix = now,
 		Dirty = false,
 		Closed = false,
+		HardReset = nil,
 	}
 
 	Sessions[player] = session
 
-	player:SetAttribute("Coins", session.Data.Coins)
-	player:SetAttribute("Level", session.Data.Level)
-	player:SetAttribute("XP", session.Data.XP)
+	session.HardReset = lockDownLeaderstats(session)
+	session.HardReset()
 
 	task.spawn(function()
 		while player.Parent == Players do
-			task.wait(60)
+			task.wait(AUTOSAVE_SECONDS)
 			local s = Sessions[player]
 			if s and not s.Closed and s.Dirty then
-				saveSession(s)
-				player:SetAttribute("Coins", s.Data.Coins)
-				player:SetAttribute("Level", s.Data.Level)
-				player:SetAttribute("XP", s.Data.XP)
+				local okSave = saveSession(s)
+				if not okSave then
+					task.wait(5)
+				end
 			end
 		end
 	end)
@@ -271,3 +355,30 @@ game:BindToClose(function()
 	end
 	task.wait(2)
 end)
+
+_G.AwardCoins = function(player: Player, amount: number)
+	local s = Sessions[player]
+	if s then award(s, "Coins", amount) end
+end
+
+_G.AwardGems = function(player: Player, amount: number)
+	local s = Sessions[player]
+	if s then award(s, "Gems", amount) end
+end
+
+_G.AddXP = function(player: Player, amount: number)
+	local s = Sessions[player]
+	if s then award(s, "XP", amount) end
+end
+
+_G.SpendCoins = function(player: Player, amount: number): boolean
+	local s = Sessions[player]
+	if s then return spend(s, "Coins", amount) end
+	return false
+end
+
+_G.SpendGems = function(player: Player, amount: number): boolean
+	local s = Sessions[player]
+	if s then return spend(s, "Gems", amount) end
+	return false
+end
