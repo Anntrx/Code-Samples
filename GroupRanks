@@ -1,33 +1,90 @@
 local Players = game:GetService("Players")
 local GroupService = game:GetService("GroupService")
-local Teams = game:GetService("Teams")
 
 local GROUP_ID = 12345678
 
-local RoleConfig = {
-	Owner = {min = 255, max = 255, level = 4},
-	Admin = {min = 200, max = 254, level = 3},
-	Staff = {min = 100, max = 199, level = 2},
-	Member = {min = 1, max = 99, level = 1},
-	Guest = {min = 0, max = 0, level = 0},
+local ROLE_RULES = {
+	{
+		name = "Owner",
+		minRank = 255,
+		maxRank = 255,
+		teamName = "Owner",
+	},
+	{
+		name = "Admin",
+		minRank = 200,
+		maxRank = 254,
+		teamName = "Admin",
+	},
+	{
+		name = "Staff",
+		minRank = 100,
+		maxRank = 199,
+		teamName = "Staff",
+	},
+	{
+		name = "Member",
+		minRank = 1,
+		maxRank = 99,
+		teamName = "Member",
+	},
+	{
+		name = "Guest",
+		minRank = 0,
+		maxRank = 0,
+		teamName = "Guest",
+	},
 }
 
-local function assignRole(player)
-	local rank = GroupService:GetRankInGroup(player.UserId, GROUP_ID)
-	player:SetAttribute("GroupRank", rank)
+local function safeGetRank(userId: number): number
+	local ok, rankOrErr = pcall(function()
+		return GroupService:GetRankInGroup(userId, GROUP_ID)
+	end)
 
-	for roleName, info in pairs(RoleConfig) do
-		if rank >= info.min and rank <= info.max then
-			player:SetAttribute("RoleName", roleName)
-			player:SetAttribute("PermissionLevel", info.level)
+	if not ok then
+		warn("[GroupRankRoles] Failed to get rank for userId:", userId, "err:", rankOrErr)
+		return 0
+	end
 
-			local team = Teams:FindFirstChild(roleName)
-			if team then
-				player.Team = team
-			end
-			return
+	return rankOrErr
+end
+
+local function pickRoleFromRank(rank: number)
+	for _, rule in ipairs(ROLE_RULES) do
+		if rank >= rule.minRank and rank <= rule.maxRank then
+			return rule
 		end
+	end
+	return { name = "Guest", teamName = "Guest" }
+end
+
+local function assignTeamAndRole(player: Player)
+	local rank = safeGetRank(player.UserId)
+	local roleRule = pickRoleFromRank(rank)
+
+	player:SetAttribute("GroupRank", rank)
+	player:SetAttribute("RoleName", roleRule.name)
+	player:SetAttribute("RoleTeam", roleRule.teamName)
+
+	local team = game:GetService("Teams"):FindFirstChild(roleRule.teamName)
+	if team then
+		player.Team = team
+	else
+		warn(("[GroupRankRoles] Team '%s' not found. Create it under Teams."):format(roleRule.teamName))
 	end
 end
 
-Players.PlayerAdded:Connect(assignRole)
+Players.PlayerAdded:Connect(function(player)
+	assignTeamAndRole(player)
+
+	player.CharacterAdded:Connect(function()
+		assignTeamAndRole(player)
+	end)
+
+	task.spawn(function()
+		while player.Parent == Players do
+			task.wait(60)
+			assignTeamAndRole(player)
+		end
+	end)
+end)
