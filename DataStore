@@ -1,32 +1,273 @@
-local DSS = game:GetService("DataStoreService")
-local PlayerStore = DSS:GetDataStore("PlayerData_V2")
+local Players = game:GetService("Players")
+local DataStoreService = game:GetService("DataStoreService")
+local HttpService = game:GetService("HttpService")
 
-local SessionLocks = {}
+local STORE_NAME = "PlayerData_V3"
+local SCHEMA_VERSION = 3
+local SERVER_PEPPER = "4d5a8f9c2b"
 
-game.Players.PlayerAdded:Connect(function(player)
-	if SessionLocks[player.UserId] then
-		player:Kick("Data already loaded.")
+local LIMITS = {
+	CoinsMax = 5_000_000_000,
+	LevelMax = 10_000,
+	XPMax = 10_000_000_000,
+}
+
+local DELTA_LIMITS = {
+	CoinsPerMinute = 2_000_000,
+	XPPerMinute = 5_000_000,
+}
+
+local store = DataStoreService:GetDataStore(STORE_NAME)
+local ActiveSessions: { [number]: boolean } = {}
+local Sessions: { [Player]: any } = {}
+
+local function checksum(str: string): string
+	local h = 2166136261
+	for i = 1, #str do
+		h = bit32.bxor(h, string.byte(str, i))
+		h = (h * 16777619) % 2 ^ 32
+	end
+	return string.format("%08x", h)
+end
+
+local function makeIntegrityStamp(userId: number, data: any): string
+	local payload = {
+		uid = userId,
+		v = data._v,
+		Coins = data.Coins,
+		Level = data.Level,
+		XP = data.XP,
+		LastSaveUnix = data.LastSaveUnix,
+	}
+	local json = HttpService:JSONEncode(payload)
+	return checksum(json .. "|" .. SERVER_PEPPER)
+end
+
+local function isFiniteNumber(n: any): boolean
+	return typeof(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
+end
+
+local function clamp(n: number, minv: number, maxv: number): number
+	if n < minv then
+		return minv
+	end
+	if n > maxv then
+		return maxv
+	end
+	return n
+end
+
+local function defaultData()
+	return {
+		_v = SCHEMA_VERSION,
+		Coins = 0,
+		Level = 1,
+		XP = 0,
+		LastSaveUnix = 0,
+		LastServerJobId = "",
+		Integrity = "",
+	}
+end
+
+local function sanitizeLoaded(userId: number, loaded: any)
+	if typeof(loaded) ~= "table" then
+		return defaultData(), false
+	end
+	if loaded._v ~= SCHEMA_VERSION then
+		return defaultData(), false
+	end
+	if not isFiniteNumber(loaded.Coins) then
+		loaded.Coins = 0
+	end
+	if not isFiniteNumber(loaded.Level) then
+		loaded.Level = 1
+	end
+	if not isFiniteNumber(loaded.XP) then
+		loaded.XP = 0
+	end
+	loaded.Coins = clamp(math.floor(loaded.Coins), 0, LIMITS.CoinsMax)
+	loaded.Level = clamp(math.floor(loaded.Level), 1, LIMITS.LevelMax)
+	loaded.XP = clamp(math.floor(loaded.XP), 0, LIMITS.XPMax)
+	if not isFiniteNumber(loaded.LastSaveUnix) then
+		loaded.LastSaveUnix = 0
+	end
+	if typeof(loaded.LastServerJobId) ~= "string" then
+		loaded.LastServerJobId = ""
+	end
+	if typeof(loaded.Integrity) ~= "string" then
+		loaded.Integrity = ""
+	end
+	local expected = makeIntegrityStamp(userId, loaded)
+	local okIntegrity = (loaded.Integrity == expected)
+	return loaded, okIntegrity
+end
+
+local function retry(fn: () -> any, attempts: number): (boolean, any)
+	local lastErr: any = nil
+	for i = 1, attempts do
+		local ok, res = pcall(fn)
+		if ok then
+			return true, res
+		end
+		lastErr = res
+		task.wait(math.min(2 ^ (i - 1) * 0.35, 6))
+	end
+	return false, lastErr
+end
+
+local function enforceDeltaLimits(session: any)
+	local now = os.time()
+	local dt = math.max(now - session.LastSnapshotUnix, 1)
+	local coinsDelta = session.Data.Coins - session.LastCoinsSnapshot
+	local xpDelta = session.Data.XP - session.LastXPSnapshot
+	local coinsPerMin = (coinsDelta / dt) * 60
+	local xpPerMin = (xpDelta / dt) * 60
+	if coinsPerMin > DELTA_LIMITS.CoinsPerMinute then
+		local allowedGain = math.floor((DELTA_LIMITS.CoinsPerMinute / 60) * dt)
+		session.Data.Coins = session.LastCoinsSnapshot + allowedGain
+	end
+	if xpPerMin > DELTA_LIMITS.XPPerMinute then
+		local allowedGain = math.floor((DELTA_LIMITS.XPPerMinute / 60) * dt)
+		session.Data.XP = session.LastXPSnapshot + allowedGain
+	end
+	session.LastCoinsSnapshot = session.Data.Coins
+	session.LastXPSnapshot = session.Data.XP
+	session.LastSnapshotUnix = now
+end
+
+local function saveSession(session: any): (boolean, string)
+	session.Data.Coins = clamp(math.floor(session.Data.Coins), 0, LIMITS.CoinsMax)
+	session.Data.Level = clamp(math.floor(session.Data.Level), 1, LIMITS.LevelMax)
+	session.Data.XP = clamp(math.floor(session.Data.XP), 0, LIMITS.XPMax)
+	enforceDeltaLimits(session)
+	local key = "u_" .. tostring(session.UserId)
+	local ok, errOrNil = retry(function()
+		return store:UpdateAsync(key, function(old)
+			local sanitizedOld, oldIntegrityOk = sanitizeLoaded(session.UserId, old)
+			if not oldIntegrityOk then
+				sanitizedOld = defaultData()
+			end
+			local newData = session.Data
+			if sanitizedOld.Coins > newData.Coins then
+				newData.Coins = sanitizedOld.Coins
+			end
+			newData.LastSaveUnix = os.time()
+			newData.LastServerJobId = game.JobId
+			newData.Integrity = makeIntegrityStamp(session.UserId, newData)
+			return newData
+		end)
+	end, 6)
+	if not ok then
+		return false, tostring(errOrNil)
+	end
+	session.Dirty = false
+	return true, "Saved"
+end
+
+local function closeSession(player: Player)
+	local session = Sessions[player]
+	if not session then
+		return
+	end
+	if session.Closed then
+		return
+	end
+	if session.Dirty then
+		saveSession(session)
+	end
+	session.Closed = true
+	Sessions[player] = nil
+	ActiveSessions[session.UserId] = nil
+end
+
+local function awardCoins(player: Player, amount: number)
+	local session = Sessions[player]
+	if not session or session.Closed then
+		return
+	end
+	if typeof(amount) ~= "number" or amount <= 0 then
+		return
+	end
+	session.Data.Coins += math.floor(amount)
+	session.Dirty = true
+	player:SetAttribute("Coins", session.Data.Coins)
+end
+
+local function addXP(player: Player, amount: number)
+	local session = Sessions[player]
+	if not session or session.Closed then
+		return
+	end
+	if typeof(amount) ~= "number" or amount <= 0 then
+		return
+	end
+	session.Data.XP += math.floor(amount)
+	session.Dirty = true
+	player:SetAttribute("XP", session.Data.XP)
+end
+
+Players.PlayerAdded:Connect(function(player)
+	if ActiveSessions[player.UserId] then
+		player:Kick("Data already active. Please rejoin.")
+		return
+	end
+	ActiveSessions[player.UserId] = true
+
+	local key = "u_" .. tostring(player.UserId)
+	local ok, loadedOrErr = retry(function()
+		return store:GetAsync(key)
+	end, 5)
+
+	if not ok then
+		ActiveSessions[player.UserId] = nil
+		player:Kick("Data failed to load. Please rejoin.")
 		return
 	end
 
-	SessionLocks[player.UserId] = true
+	local data, integrityOk = sanitizeLoaded(player.UserId, loadedOrErr)
+	if not integrityOk then
+		data = defaultData()
+	end
 
-	local data
-	pcall(function()
-		data = PlayerStore:GetAsync(player.UserId)
-	end)
-
-	player:SetAttribute("Coins", data and data.Coins or 0)
-end)
-
-game.Players.PlayerRemoving:Connect(function(player)
-	local saveData = {
-		Coins = player:GetAttribute("Coins") or 0
+	local now = os.time()
+	local session = {
+		UserId = player.UserId,
+		Data = data,
+		LoadedAtUnix = now,
+		LastCoinsSnapshot = data.Coins,
+		LastXPSnapshot = data.XP,
+		LastSnapshotUnix = now,
+		Dirty = false,
+		Closed = false,
 	}
 
-	pcall(function()
-		PlayerStore:SetAsync(player.UserId, saveData)
-	end)
+	Sessions[player] = session
 
-	SessionLocks[player.UserId] = nil
+	player:SetAttribute("Coins", session.Data.Coins)
+	player:SetAttribute("Level", session.Data.Level)
+	player:SetAttribute("XP", session.Data.XP)
+
+	task.spawn(function()
+		while player.Parent == Players do
+			task.wait(60)
+			local s = Sessions[player]
+			if s and not s.Closed and s.Dirty then
+				saveSession(s)
+				player:SetAttribute("Coins", s.Data.Coins)
+				player:SetAttribute("Level", s.Data.Level)
+				player:SetAttribute("XP", s.Data.XP)
+			end
+		end
+	end)
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+	closeSession(player)
+end)
+
+game:BindToClose(function()
+	for player in pairs(Sessions) do
+		closeSession(player)
+	end
+	task.wait(2)
 end)
