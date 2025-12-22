@@ -1,0 +1,33 @@
+local Players = game:GetService("Players")
+local GroupService = game:GetService("GroupService")
+local Teams = game:GetService("Teams")
+
+local GROUP_ID = 12345678
+
+local RoleConfig = {
+	Owner = {min = 255, max = 255, level = 4},
+	Admin = {min = 200, max = 254, level = 3},
+	Staff = {min = 100, max = 199, level = 2},
+	Member = {min = 1, max = 99, level = 1},
+	Guest = {min = 0, max = 0, level = 0},
+}
+
+local function assignRole(player)
+	local rank = GroupService:GetRankInGroup(player.UserId, GROUP_ID)
+	player:SetAttribute("GroupRank", rank)
+
+	for roleName, info in pairs(RoleConfig) do
+		if rank >= info.min and rank <= info.max then
+			player:SetAttribute("RoleName", roleName)
+			player:SetAttribute("PermissionLevel", info.level)
+
+			local team = Teams:FindFirstChild(roleName)
+			if team then
+				player.Team = team
+			end
+			return
+		end
+	end
+end
+
+Players.PlayerAdded:Connect(assignRole)
