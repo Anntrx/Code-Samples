@@ -1,0 +1,32 @@
+local DSS = game:GetService("DataStoreService")
+local PlayerStore = DSS:GetDataStore("PlayerData_V2")
+
+local SessionLocks = {}
+
+game.Players.PlayerAdded:Connect(function(player)
+	if SessionLocks[player.UserId] then
+		player:Kick("Data already loaded.")
+		return
+	end
+
+	SessionLocks[player.UserId] = true
+
+	local data
+	pcall(function()
+		data = PlayerStore:GetAsync(player.UserId)
+	end)
+
+	player:SetAttribute("Coins", data and data.Coins or 0)
+end)
+
+game.Players.PlayerRemoving:Connect(function(player)
+	local saveData = {
+		Coins = player:GetAttribute("Coins") or 0
+	}
+
+	pcall(function()
+		PlayerStore:SetAsync(player.UserId, saveData)
+	end)
+
+	SessionLocks[player.UserId] = nil
+end)
